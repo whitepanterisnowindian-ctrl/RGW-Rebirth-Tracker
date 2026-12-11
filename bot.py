@@ -8,15 +8,16 @@ import math
 import sys
 import random
 import traceback
+import asyncio
 from datetime import datetime, timezone
 from asyncio import create_task, run as async_run
 from aiohttp import web
 
 # Token & Settings
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-CLAN_TAG = os.getenv("CLAN_TAG", "RGW")
-CHANNEL_ID = os.getenv("CHANNEL_ID")                     # Kanaal voor Rebirths (xx:00)
-POWERFULCOINS_CHANNEL_ID = os.getenv("POWERFULCOINS_CHANNEL_ID")   # Kanaal voor PowerfulCoins (xx:30)
+CLAN_TAG = os.getenv("CLAN_TAG", "L90N")
+CHANNEL_ID = os.getenv("CHANNEL_ID")                               # Kanaal voor Rebirths (xx:00)
+CHRISTMASCANDY_CHANNEL_ID = os.getenv("CHRISTMASCANDY_CHANNEL_ID") or os.getenv("POWERFULCOINS_CHANNEL_ID")  # Kanaal voor ChristmasCandy (xx:30)
 API_BASE = "https://public-api.powerfulstudio.xyz"
 
 DB_PATH = "/var/data/rebirths.db" if os.path.exists("/var/data") else "rebirths.db"
@@ -41,29 +42,30 @@ def init_db():
                 user_id TEXT,
                 username TEXT,
                 rebirths REAL,
-                powerfulcoins REAL
+                christmascandy REAL
             )
         ''')
         try:
-            c.execute("ALTER TABLE snapshots ADD COLUMN powerfulcoins REAL DEFAULT 0")
+            c.execute("ALTER TABLE snapshots ADD COLUMN christmascandy REAL DEFAULT 0")
         except sqlite3.OperationalError:
             pass
-        # Migratie voor eventuele oude tabellen die 'pumpkins' heetten
-        try:
-            c.execute("ALTER TABLE snapshots RENAME COLUMN pumpkins TO powerfulcoins")
-        except sqlite3.OperationalError:
-            pass
-            
+        for old_col in ["powerfulcoins", "pumpkins"]:
+            try:
+                c.execute(f"ALTER TABLE snapshots RENAME COLUMN {old_col} TO christmascandy")
+                break
+            except sqlite3.OperationalError:
+                pass
+
         conn.commit()
         conn.close()
     except Exception as e:
         print(f"Database init error: {e}")
 
-def save_snapshot(user_id, username, rebirths, powerfulcoins):
+def save_snapshot(user_id, username, rebirths, christmascandy):
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        c.execute("INSERT INTO snapshots VALUES (?, ?, ?, ?, ?)", (time.time(), str(user_id), username, rebirths, powerfulcoins))
+        c.execute("INSERT INTO snapshots VALUES (?, ?, ?, ?, ?)", (time.time(), str(user_id), username, rebirths, christmascandy))
         conn.commit()
         conn.close()
     except Exception as e:
@@ -171,34 +173,37 @@ async def fetch_clan_data(session, tag):
         print(f"API Error: {e}")
     return None
 
-def extract_currency_map(clan_data, keyword="powerfulCoins"):
+def extract_currency_map(clan_data, keyword="christmasCandy"):
     currency_map = {}
     currencies = clan_data.get("currencies", {})
-    
+
     target_key = None
-    for key in currencies.keys():
-        if keyword.lower() in key.lower():
-            target_key = key
-            break
-            
+    if keyword in currencies:
+        target_key = keyword
+    else:
+        for key in currencies.keys():
+            if keyword.lower() in key.lower():
+                target_key = key
+                break
+
     if target_key and isinstance(currencies[target_key], list):
         for entry in currencies[target_key]:
             u_id = str(entry.get("userId") or entry.get("id", ""))
             amount = float(entry.get("amount", 0))
             if u_id:
                 currency_map[u_id] = amount
-                
+
     return currency_map
 
-async def build_entry(session, idx, m, members, stat_type="rebirths", coin_map=None):
+async def build_entry(session, idx, m, members, stat_type="rebirths", candy_map=None):
     u_id = str(m.get("userId") or m.get("id") or m.get("username"))
     username = await resolve_username(session, m)
     safe_username = username.replace("_", "\\_")
-    
+
     if stat_type == "rebirths":
         total = float(m.get("rebirths", 0))
     else:
-        total = float(coin_map.get(u_id, 0) if coin_map else 0)
+        total = float(candy_map.get(u_id, 0) if candy_map else 0)
 
     t_3h = get_stat_ago(u_id, 3, stat_type)
     t_6h = get_stat_ago(u_id, 6, stat_type)
@@ -235,7 +240,7 @@ async def build_entry(session, idx, m, members, stat_type="rebirths", coin_map=N
                 next_val = float(next_member.get("rebirths", 0))
             else:
                 nm_id = str(next_member.get("userId") or next_member.get("id") or next_member.get("username"))
-                next_val = float(coin_map.get(nm_id, 0) if coin_map else 0)
+                next_val = float(candy_map.get(nm_id, 0) if candy_map else 0)
             diff = total - next_val
             gap_line = f"└ 👑 **leads #2 by {format_number(diff)}**"
         else:
@@ -246,7 +251,7 @@ async def build_entry(session, idx, m, members, stat_type="rebirths", coin_map=N
         if stat_type == "rebirths":
             prev_total = float(prev_member.get("rebirths", 0))
         else:
-            prev_total = float(coin_map.get(prev_u_id, 0) if coin_map else 0)
+            prev_total = float(candy_map.get(prev_u_id, 0) if candy_map else 0)
 
         prev_t1h = get_stat_ago(prev_u_id, 1, stat_type)
         prev_gain1h = (prev_total - prev_t1h) if prev_t1h is not None else 0.0
@@ -256,7 +261,7 @@ async def build_entry(session, idx, m, members, stat_type="rebirths", coin_map=N
         if gain_1h > prev_gain1h:
             speed_diff = gain_1h - prev_gain1h
             hours_to_overtake = diff / speed_diff if speed_diff > 0 else 0
-            
+
             if hours_to_overtake < 24:
                 overtake_str = f" · ~{hours_to_overtake:.1f}h"
             else:
@@ -284,25 +289,25 @@ async def build_leaderboard_embeds(stat_type="rebirths"):
             return None, None
 
         members = clan_data["members"]
-        coin_map = {}
+        candy_map = {}
 
-        if stat_type == "powerfulcoins":
-            coin_map = extract_currency_map(clan_data, keyword="powerfulCoins")
-            members.sort(key=lambda x: float(coin_map.get(str(x.get("userId") or x.get("id") or x.get("username")), 0)), reverse=True)
+        if stat_type == "christmascandy":
+            candy_map = extract_currency_map(clan_data, keyword="christmasCandy")
+            members.sort(key=lambda x: float(candy_map.get(str(x.get("userId") or x.get("id") or x.get("username")), 0)), reverse=True)
         else:
             members.sort(key=lambda x: float(x.get("rebirths", 0)), reverse=True)
 
         lines_part1, lines_part2 = [], []
 
         for idx, m in enumerate(members[:10], start=1):
-            entry = await build_entry(session, idx, m, members, stat_type, coin_map)
+            entry = await build_entry(session, idx, m, members, stat_type, candy_map)
             lines_part1.append(entry)
 
         for idx, m in enumerate(members[10:25], start=11):
-            entry = await build_entry(session, idx, m, members, stat_type, coin_map)
+            entry = await build_entry(session, idx, m, members, stat_type, candy_map)
             lines_part2.append(entry)
 
-        title_prefix = "📊 Rebirth Stats" if stat_type == "rebirths" else "🪙 PowerfulCoins Stats"
+        title_prefix = "📊 Rebirth Stats" if stat_type == "rebirths" else "🍬 Christmas Candy Stats"
         embed1 = discord.Embed(title=f"{title_prefix} — Clan {CLAN_TAG} (1-10)", color=0x2b2d31, description="\n\n".join(lines_part1))
         embed2 = discord.Embed(title=f"{title_prefix} — Clan {CLAN_TAG} (11-25)", color=0x2b2d31, description="\n\n".join(lines_part2) if lines_part2 and lines_part2[0] else None)
 
@@ -314,19 +319,19 @@ async def track_data():
     async with aiohttp.ClientSession() as session:
         clan_data = await fetch_clan_data(session, CLAN_TAG)
         if clan_data and "members" in clan_data:
-            coin_map = extract_currency_map(clan_data, keyword="powerfulCoins")
+            candy_map = extract_currency_map(clan_data, keyword="christmasCandy")
             for member in clan_data["members"]:
                 u_id = str(member.get("userId") or member.get("id") or member.get("username"))
                 username = await resolve_username(session, member)
                 rebirths = float(member.get("rebirths", 0))
-                powerfulcoins = float(coin_map.get(u_id, 0))
-                save_snapshot(u_id, username, rebirths, powerfulcoins)
+                christmascandy = float(candy_map.get(u_id, 0))
+                save_snapshot(u_id, username, rebirths, christmascandy)
 
-# Broadcasters (Rebirths om xx:00 en PowerfulCoins om xx:30)
+# Broadcasters (Rebirths om xx:00 en ChristmasCandy om xx:30)
 @tasks.loop(minutes=1)
 async def hourly_broadcaster():
     now = datetime.now(timezone.utc)
-    
+
     if now.minute == 0 and CHANNEL_ID:
         try:
             channel = bot.get_channel(int(CHANNEL_ID))
@@ -337,15 +342,15 @@ async def hourly_broadcaster():
         except Exception as err:
             print(f"Error in rebirth broadcaster: {err}")
 
-    if now.minute == 30 and POWERFULCOINS_CHANNEL_ID:
+    if now.minute == 30 and CHRISTMASCANDY_CHANNEL_ID:
         try:
-            p_channel = bot.get_channel(int(POWERFULCOINS_CHANNEL_ID))
+            p_channel = bot.get_channel(int(CHRISTMASCANDY_CHANNEL_ID))
             if p_channel:
-                e1, e2 = await build_leaderboard_embeds("powerfulcoins")
+                e1, e2 = await build_leaderboard_embeds("christmascandy")
                 if e1: await p_channel.send(embed=e1)
                 if e2 and e2.description: await p_channel.send(embed=e2)
         except Exception as err:
-            print(f"Error in powerfulcoins broadcaster: {err}")
+            print(f"Error in christmascandy broadcaster: {err}")
 
 @hourly_broadcaster.before_loop
 async def before_hourly_broadcaster():
@@ -367,19 +372,20 @@ async def send_leaderboard(ctx):
             await ctx.send(embed=e1)
             if e2 and e2.description: await ctx.send(embed=e2)
 
-@bot.command(name="powerfulcoins")
-async def send_powerfulcoins_leaderboard(ctx):
+@bot.command(name="christmascandy")
+async def send_christmascandy_leaderboard(ctx):
     async with ctx.typing():
-        e1, e2 = await build_leaderboard_embeds("powerfulcoins")
+        e1, e2 = await build_leaderboard_embeds("christmascandy")
         if e1:
             await ctx.send(embed=e1)
             if e2 and e2.description: await ctx.send(embed=e2)
+        else:
+            await ctx.send("Kon geen data ophalen voor christmasCandy.")
 
-# Achtervang voor oude commando's
-@bot.command(name="pumpkins")
-async def send_old_pumpkins_redirect(ctx):
+@bot.command(name="powerfulcoins", aliases=["pumpkins"])
+async def send_old_currency_redirect(ctx):
     async with ctx.typing():
-        e1, e2 = await build_leaderboard_embeds("powerfulcoins")
+        e1, e2 = await build_leaderboard_embeds("christmascandy")
         if e1:
             await ctx.send(embed=e1)
             if e2 and e2.description: await ctx.send(embed=e2)
@@ -413,9 +419,9 @@ async def main():
     if not BOT_TOKEN:
         print("FOUT: Geen BOT_TOKEN ingesteld.")
         return
-    
+
     await start_dummy_webserver()
-    
+
     while True:
         try:
             print("🤖 Verbinden met Discord...")
