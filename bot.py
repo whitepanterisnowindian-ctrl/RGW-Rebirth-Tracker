@@ -15,7 +15,7 @@ from aiohttp import web
 
 # Token & Settings
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-CLAN_TAG = os.getenv("CLAN_TAG", "L90N")
+CLAN_TAG = os.getenv("CLAN_TAG", "RGW")
 CHANNEL_ID = os.getenv("CHANNEL_ID")                               # Kanaal voor Rebirths (xx:00)
 CHRISTMASCANDY_CHANNEL_ID = os.getenv("CHRISTMASCANDY_CHANNEL_ID") or os.getenv("POWERFULCOINS_CHANNEL_ID")  # Kanaal voor ChristmasCandy (xx:30)
 API_BASE = "https://public-api.powerfulstudio.xyz"
